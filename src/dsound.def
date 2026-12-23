@@ -1,0 +1,14 @@
+LIBRARY dsound
+EXPORTS
+    DirectSoundCreate=jp_DirectSoundCreate @1
+    DirectSoundEnumerateA=jp_DirectSoundEnumerateA @2
+    DirectSoundEnumerateW=jp_DirectSoundEnumerateW @3
+    DllCanUnloadNow=jp_DllCanUnloadNow @4 PRIVATE
+    DllGetClassObject=jp_DllGetClassObject @5 PRIVATE
+    DirectSoundCaptureCreate=jp_DirectSoundCaptureCreate @6
+    DirectSoundCaptureEnumerateA=jp_DirectSoundCaptureEnumerateA @7
+    DirectSoundCaptureEnumerateW=jp_DirectSoundCaptureEnumerateW @8
+    GetDeviceID=jp_GetDeviceID @9
+    DirectSoundFullDuplexCreate=jp_DirectSoundFullDuplexCreate @10
+    DirectSoundCreate8=jp_DirectSoundCreate8 @11
+    DirectSoundCaptureCreate8=jp_DirectSoundCaptureCreate8 @12
