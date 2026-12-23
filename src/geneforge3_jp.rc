@@ -3,8 +3,8 @@
 
 // 配布版・試験版に共通のバージョン情報
 1 VERSIONINFO
-FILEVERSION 1,0,0,0
-PRODUCTVERSION 1,0,0,0
+FILEVERSION 1,1,0,0
+PRODUCTVERSION 1,1,0,0
 FILEOS 0x40004L
 FILETYPE VFT_DLL
 BEGIN
@@ -15,8 +15,8 @@ BEGIN
       VALUE "CompanyName", "higesho"
       VALUE "ProductName", "Geneforge 3 日本語化パッチ（非公式）"
       VALUE "FileDescription", "Geneforge 3 日本語化パッチ（非公式）"
-      VALUE "FileVersion", "1.0.0.0"
-      VALUE "ProductVersion", "1.0"
+      VALUE "FileVersion", "1.1.0.0"
+      VALUE "ProductVersion", "1.1"
       VALUE "InternalName", "Geneforge3_JP"
       VALUE "OriginalFilename", "dsound.dll"
       VALUE "Comments", "https://higesho.github.io/geneforge3-jp/"

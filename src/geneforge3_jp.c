@@ -123,7 +123,6 @@ static char *to_game_encoding(const char *utf8, int *unmappable)
     return out;
 }
 
-static int g_needPositional;
 static int g_forceScan; // [debug] force_scan=1: search everything as for another build (tests the search)
 
 static int __cdecl my_sprintf(char *buf, const char *fmt, ...)
@@ -136,18 +135,24 @@ static int __cdecl my_sprintf(char *buf, const char *fmt, ...)
     else
         r = vsprintf(buf, fmt, ap);
     va_end(ap);
+    // a message line is cut to 79 bytes: do not leave the first half of a character at the end
+    if (!strcmp(fmt, "%-79.79s"))
+    {
+        BYTE *q = (BYTE *)buf;
+        while (*q)
+        {
+            if (*q < 0x80)
+                q++;
+            else if (q[1] >= 0xa1)
+                q += 2;
+            else
+                *q++ = ' ';
+        }
+    }
     return r;
 }
 
 static void install_sprintf_hook(void); // needs the hook points
-
-static int is_positional(const char *s)
-{
-    for (; *s; s++)
-        if (s[0] == '%' && s[1] >= '1' && s[1] <= '9' && s[2] == '$')
-            return 1;
-    return 0;
-}
 
 // Other builds keep the same strings at other addresses. A string is identified by its
 // text and by how many relocated pointers refer to it (the "refs" column, counted in
@@ -357,8 +362,6 @@ static void load_exe_strings(const char *dir)
                 }
                 continue;
             }
-            if (is_positional(jp))
-                g_needPositional = 1;
             strmap_put((DWORD)(g_base + rva), (DWORD)jp);
             ok++;
         }
@@ -403,8 +406,7 @@ static void load_exe_strings(const char *dir)
         FlushInstructionCache(GetCurrentProcess(), NULL, 0);
         jp_log("exe strings: %d translated (%d written in place), %d skipped, %d references patched\n", ok, inPlace, skipped, patched);
     }
-    if (g_needPositional)
-        install_sprintf_hook();
+    install_sprintf_hook();
 }
 
 // ---------------------------------------------------------------- dsound passthrough
@@ -1070,14 +1072,47 @@ static int resolve_hooks(const char *exeName)
 }
 
 // ---------------------------------------------------------------- config
-static char g_fontFace[64] = "";  // empty: keep the game's fonts (Japanese comes from Windows' font linking)
+static WCHAR g_fontFace[64] = L""; // empty: keep the game's fonts (Japanese comes from Windows' font linking)
 static int g_sizeAdjust = 0;       // added to the height of every font the game makes
+
+// The ini may be UTF-8 or Shift_JIS: read the face name as bytes and try both, so that names like
+// "face=\u30E1\u30A4\u30EA\u30AA" work (GetPrivateProfileString would garble the UTF-8 one).
+static void load_face(const char *ini)
+{
+    char line[256];
+    WCHAR w[64];
+    FILE *f = fopen(ini, "rb");
+    if (!f)
+        return;
+    while (fgets(line, sizeof line, f))
+    {
+        char *p = line, *e;
+        while (*p == ' ' || *p == '\t')
+            p++;
+        if (_strnicmp(p, "face", 4))
+            continue;
+        for (p += 4; *p == ' ' || *p == '\t'; p++)
+            ;
+        if (*p++ != '=')
+            continue;
+        while (*p == ' ' || *p == '\t' || *p == '"')
+            p++;
+        e = p + strlen(p);
+        while (e > p && strchr(" \t\r\n\"", e[-1]))
+            *--e = 0;
+        if (*p && (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, p, -1, w, 64) ||
+                   MultiByteToWideChar(932, 0, p, -1, w, 64)))
+            lstrcpynW(g_fontFace, w, 32); // LF_FACESIZE
+        break;
+    }
+    fclose(f);
+}
 
 static void load_config(const char *dir)
 {
     char ini[MAX_PATH];
     _snprintf(ini, sizeof ini, "%s\\geneforge3_jp.ini", dir);
-    GetPrivateProfileStringA("font", "face", g_fontFace, g_fontFace, sizeof g_fontFace, ini);
+    load_face(ini);
     g_sizeAdjust = GetPrivateProfileIntA("font", "size_adjust", g_sizeAdjust, ini);
 #ifdef GF3JP_TEST
     // 試験版（build.bat test）だけ: [debug] force_scan=1 で探索を強制、=2 で 1 つ見つからないふりをする
@@ -1201,7 +1236,7 @@ static int wrap_japanese(HDC dc, const WCHAR *s, int n, int width, WCHAR *out, i
             i = brk;
             if (i < end)
             {
-                while (i < end && s[i] == L' ')
+                while (i < end && (s[i] == L' ' || s[i] == 0x3000)) // no blank at the start of the new line
                     i++;
                 if (i < end)
                     out[o++] = L'\n';
@@ -1221,13 +1256,83 @@ static int wrap_japanese(HDC dc, const WCHAR *s, int n, int width, WCHAR *out, i
     return o;
 }
 
+// The game joins its messages from pieces in code: a name, a number, then a shared "." or ")".
+// The pieces themselves are also used elsewhere, so they stay as they are and only the text that is
+// about to be drawn or measured is tidied (nothing the game keeps or compares changes). Text without
+// Japanese is left alone (returns 0).
+//   "...X."            -> "...X\u3002"  (full stop after a Japanese character, or at the end of the text)
+//   "\uFF0812)"        -> closing bracket in the same width as the opening one
+//   "\uFF08... %40)"   -> "\uFF08... 40%\uFF09" (the game writes the percent sign before the number)
+#define TIDY_MAX 2048
+static int tidy_text(const WCHAR *s, int n, WCHAR *out)
+{
+    int i, o = 0, jp = 0, open = 0, half = 0; // open: full-width brackets, half: ASCII ones
+    if (!s || n <= 0 || n > TIDY_MAX - 64)
+        return 0;
+    for (i = 0; i < n; i++)
+        jp |= s[i] >= 0x3000 && s[i] < 0xFF61;
+    if (!jp)
+        return 0;
+    for (i = 0; i < n; i++)
+    {
+        WCHAR c = s[i], next = i + 1 < n ? s[i + 1] : 0;
+        if (o >= TIDY_MAX - 8)
+            return 0;
+        if (c == 0xFF08)
+            open++;
+        else if (c == 0xFF09 && open)
+            open--;
+        else if (c == L'(')
+            half++;
+        else if (c == L')')
+        {
+            if (half)
+                half--;
+            else if (open)
+                open--, c = 0xFF09;
+        }
+        else if (c == L'%' && open)
+        {
+            int k = i + 1;
+            while (k < n && s[k] >= L'0' && s[k] <= L'9')
+                k++;
+            if (k > i + 1 && k < i + 5 && k < n && (s[k] == L')' || s[k] == 0xFF09))
+            {
+                for (i++; i < k; i++)
+                    out[o++] = s[i];
+                i = k - 1; // the bracket comes next
+            }
+        }
+        else if (c == L'.' && next != L'.' && (!o || out[o - 1] != L'.'))
+        {
+            int k = i + 1, wide = o && out[o - 1] >= 0x3000;
+            while (k < n && s[k] == L' ')
+                k++;
+            if (k >= n || (wide && (next <= L' ' || next >= 0x80 || next == L'|')))
+            {
+                if (wide && wcschr(L"\u3002\uFF01\uFF1F", out[o - 1]))
+                    continue; // already ended
+                c = 0x3002;
+            }
+        }
+        out[o++] = c;
+    }
+    out[o] = 0;
+    return o;
+}
+
 static int WINAPI my_DrawTextW(HDC dc, LPCWSTR s, int n, LPRECT r, UINT fmt)
 {
-    WCHAR lines[2048];
+    WCHAR lines[2048], tidy[TIDY_MAX];
     int m;
     SelectClipRgn(dc, NULL);
     if (s && n > 0)
         n = (int)wcsnlen(s, n);
+    if ((m = tidy_text(s, n, tidy)) > 0)
+    {
+        s = tidy;
+        n = m;
+    }
     if (s && n > 0 && r && (fmt & DT_WORDBREAK) && !(fmt & DT_SINGLELINE) &&
         (m = wrap_japanese(dc, s, n, r->right - r->left, lines, 2048)) > 0)
     {
@@ -1252,8 +1357,12 @@ static int WINAPI my_DrawTextW(HDC dc, LPCWSTR s, int n, LPRECT r, UINT fmt)
 
 static BOOL WINAPI my_GetTextExtentPoint32W(HDC dc, LPCWSTR s, int n, LPSIZE sz)
 {
+    WCHAR tidy[TIDY_MAX];
+    int m;
     if (s && n > 0)
         n = (int)wcsnlen(s, n);
+    if ((m = tidy_text(s, n, tidy)) > 0)
+        return g_realGTEP32W(dc, tidy, m, sz);
     return g_realGTEP32W(dc, s, n, sz);
 }
 
@@ -1267,7 +1376,6 @@ static HFONT WINAPI my_CreateFontW(int h, int w, int esc, int ori, int weight, D
                                    DWORD strike, DWORD charset, DWORD outPrec, DWORD clipPrec, DWORD quality,
                                    DWORD pitch, LPCWSTR face)
 {
-    WCHAR wface[64];
     if (g_fontLogged < 8)
     {
         char a[64] = "";
@@ -1276,9 +1384,9 @@ static HFONT WINAPI my_CreateFontW(int h, int w, int esc, int ori, int weight, D
         jp_log("CreateFontW h=%d w=%d weight=%d charset=%lu face=%s\n", h, w, weight, charset, a);
         g_fontLogged++;
     }
-    if (g_fontFace[0] && MultiByteToWideChar(CP_UTF8, 0, g_fontFace, -1, wface, 64))
+    if (g_fontFace[0])
     {
-        face = wface;
+        face = g_fontFace;
         charset = SHIFTJIS_CHARSET;
     }
     else if (face && !lstrcmpiW(face, L"MS Sans Serif"))
@@ -1538,7 +1646,7 @@ static void install_sprintf_hook(void)
     *(DWORD *)(p + 1) = (DWORD)my_sprintf - (DWORD)(p + 5);
     VirtualProtect(p, 5, old, &old);
     FlushInstructionCache(GetCurrentProcess(), p, 5);
-    jp_log("sprintf replaced (positional formats)\n");
+    jp_log("sprintf replaced (positional formats, message line cut)\n");
 }
 
 // ---------------------------------------------------------------- dialogs
@@ -1675,7 +1783,12 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID reserved)
 #ifdef GF3JP_TEST
         test_init(data);
 #endif
-        jp_log("Geneforge 3 JP hook loaded. base=%p face=%s\n", g_base, g_fontFace[0] ? g_fontFace : "(game)");
+        {
+            char face[128] = "(game)";
+            if (g_fontFace[0])
+                WideCharToMultiByte(CP_UTF8, 0, g_fontFace, -1, face, sizeof face, NULL, NULL);
+            jp_log("Geneforge 3 JP hook loaded. base=%p face=%s size_adjust=%d\n", g_base, face, g_sizeAdjust);
+        }
         if (!resolve_hooks("Geneforge 3.exe"))
         {
             jp_log("this Geneforge 3.exe is not supported: Japanese is turned off and the game runs unchanged\n");
